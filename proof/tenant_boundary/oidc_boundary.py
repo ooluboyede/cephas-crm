@@ -316,3 +316,20 @@ class SessionGate:
                 return result
         except Exception:
             raise Denied("identity denied") from None
+
+    def approve_contact_actor(self,session,tenant,bu):
+        """Trusted explicit-approval adapter; no approval based on model claims."""
+        try:
+            with self._lock:
+                now=self._verifier.now()
+                self._prune(now)
+                entry=self._sessions.get(session)
+                need(entry is not None and callable(self._mutation_claim))
+                token,nonce,principal,deadline,_=entry
+                actual,acr,_,_=self._verifier.verify(token,nonce)
+                actor=self._principals.get(principal)
+                need(actual==principal and acr=="urn:cephas:proof:mfa" and now<deadline)
+                need((tenant,bu)==("A","1") and actor in ("alice","charlie"))
+                return actor
+        except Exception:
+            raise Denied("approval denied") from None

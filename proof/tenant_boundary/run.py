@@ -20,6 +20,7 @@ from licence_bridge import ReadEntitlement
 from independent_authority import R2Proof, AuthorityDenied
 from integrated_mutation import IntegratedMutationAuthority
 from integration_boundary import IntegrationBoundary, Identity, ReplayJournal, canonical, DOMAIN, approved_destination, ai_payload
+from job_delegation import DelegationBoundary, JobJournal, signed, WORKLOAD
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1217,6 +1218,143 @@ class Boundary(unittest.TestCase):
                 ai_payload(metadata,True)
         self.assertEqual(ai_payload({"record_count":1},True),b'{"record_count":1}')
 
+    def delegation_fixture(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        clock=[1800000000]
+        journal=JobJournal(r.local.parent/"jobs.sqlite",r.deployment)
+        journal.initialize()
+        approval_key,worker_key=secrets.token_bytes(32),secrets.token_bytes(32)
+        def build(j=journal):
+            return DelegationBoundary(r,gate,Session,claim,j,lambda:clock[0],approval_key,worker_key)
+        def envelope(job,digest,**changes):
+            p={"version":1,"worker":"worker1","job":job,"approval_sha256":digest,
+               "issued":clock[0],"expires":clock[0]+30,"deployment":r.deployment}
+            p.update(changes)
+            return signed(worker_key,WORKLOAD,p)
+        return r,gate,login,clock,journal,build,envelope
+
+    def test_f06_approved_job_executes_without_retaining_user_session(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        session=login()
+        job,digest=service.approve(session,"A","1",canonical({"target":"approved1"}))
+        gate.logout(session)
+        self.assertEqual(build(JobJournal(journal.path,r.deployment)).execute(envelope(job,digest)),"applied")
+        with self.assertRaises(Denied):
+            service.execute(envelope(job,digest))
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+        self.assertEqual(r.guard().audit_sequence,1)
+
+    def test_f06_job_requires_explicit_mfa_approval_and_exact_workload(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        body=canonical({"target":"approved1"})
+        with self.assertRaises(Denied):
+            service.approve(login(acr="urn:cephas:proof:password"),"A","1",body)
+        with self.assertRaises(Denied):
+            service.approve(login("subject-bob"),"B","1",body)
+        job,digest=service.approve(login(),"A","1",body)
+        raw=envelope(job,digest)
+        bad=json.loads(raw)
+        bad["signature"]="0"*64
+        for attempt in (canonical(bad),envelope(job,"0"*64),
+                        envelope(job,digest,worker="other"),
+                        envelope(job,digest,deployment=str(uuid.uuid4()))):
+            with self.assertRaises(Denied):
+                service.execute(attempt)
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        self.assertEqual(service.execute(raw),"applied")
+
+    def test_f06_job_cancellation_actor_and_replay(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        alice=login()
+        job,digest=service.approve(alice,"A","1",canonical({"target":"approved1"}))
+        with self.assertRaises(Denied):
+            service.cancel(login("subject-charlie"),job)
+        service.cancel(alice,job)
+        with self.assertRaises(Denied):
+            service.execute(envelope(job,digest))
+        with self.assertRaises(Denied):
+            service.cancel(alice,job)
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f06_job_reactivated_membership_invalidates_old_approval(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        job,digest=service.approve(login(),"A","1",canonical({"target":"approved1"}))
+        self.admin.query("UPDATE auth.membership SET active=false,revision=revision+1 WHERE principal='alice' AND tenant='A' AND bu='1'")
+        try:
+            with self.assertRaises(Denied):
+                service.execute(envelope(job,digest))
+        finally:
+            self.admin.query("UPDATE auth.membership SET active=true,revision=revision+1 WHERE principal='alice' AND tenant='A' AND bu='1'")
+        with self.assertRaises(Denied):
+            service.execute(envelope(job,digest))
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f06_job_tamper_expiry_and_clock_rollback(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        job,digest=service.approve(login(),"A","1",canonical({"target":"approved1"}))
+        db=sqlite3.connect(journal.path)
+        try:
+            db.execute("UPDATE jobs SET body=? WHERE id=?",(canonical({"target":"other"}),job))
+            db.commit()
+            with self.assertRaises(Denied):
+                service.execute(envelope(job,digest))
+            db.execute("UPDATE jobs SET body=? WHERE id=?",(canonical({"target":"approved1"}),job))
+            db.commit()
+        finally:
+            db.close()
+        clock[0]+=60
+        with self.assertRaises(Denied):
+            service.execute(envelope(job,digest))
+        clock[0]-=60
+        with self.assertRaises(Denied):
+            service.execute(envelope(job,digest))
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f06_job_claim_is_single_winner_and_running_not_retried(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        job,digest=service.approve(login(),"A","1",canonical({"target":"approved1"}))
+        approval,body=journal.pending(job,clock[0])
+        def claim():
+            try:
+                JobJournal(journal.path,r.deployment).claim(job,approval,body,clock[0])
+                return "won"
+            except Denied:
+                return "denied"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tasks=[pool.submit(claim) for _ in range(2)]
+            self.assertEqual(sorted(x.result(timeout=10) for x in tasks),["denied","won"])
+        with self.assertRaises(Denied):
+            build().execute(envelope(job,digest))
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f06_job_anchor_failure_is_uncertain_and_never_retried(self):
+        r,gate,login,clock,journal,build,envelope=self.delegation_fixture()
+        service=build()
+        job,digest=service.approve(login(),"A","1",canonical({"target":"approved1"}))
+        original=r._append_receipt
+        def interrupted(*args):
+            raise RuntimeError("simulated anchor failure")
+        r._append_receipt=interrupted
+        try:
+            with self.assertRaises(Denied):
+                service.execute(envelope(job,digest))
+        finally:
+            r._append_receipt=original
+        db=sqlite3.connect(journal.path)
+        try:
+            self.assertEqual(db.execute("SELECT state FROM jobs WHERE id=?",(job,)).fetchone(),("uncertain",))
+        finally:
+            db.close()
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+        with self.assertRaises(Denied):
+            build().execute(envelope(job,digest))
+
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1821,7 +1959,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 103:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 110:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):
