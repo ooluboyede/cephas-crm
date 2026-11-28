@@ -18,6 +18,7 @@ from oidc_boundary import OIDCVerifier, SessionGate
 from oidc_fixture import TestIdP
 from licence_bridge import ReadEntitlement
 from independent_authority import R2Proof, AuthorityDenied
+from integrated_mutation import IntegratedMutationAuthority
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -267,12 +268,12 @@ class Boundary(unittest.TestCase):
         self.ia.query(f"SELECT auth.bind_self('A','1','{self.actor_epoch()}')", "42501")
         self.a.query(f"SELECT auth.bind_self('A','1','{self.actor_epoch()}')", "42501")
 
-    def r2_fixture(self):
+    def r2_fixture(self,authority_class=R2Proof):
         authority = Session("postgres", AUTHORITY_NAME, AUTHORITY_PASSWORD)
         self.sessions.append(authority)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        return R2Proof(self.admin, authority, Path(directory.name) / "local.sqlite")
+        return authority_class(self.admin, authority, Path(directory.name) / "local.sqlite")
 
     def test_f02_f03_external_head_rejects_coordinated_restore(self):
         r = self.r2_fixture()
@@ -615,8 +616,8 @@ class Boundary(unittest.TestCase):
             with self.assertRaises(Exception):
                 verify_rotation(raw,r.signer.sign(raw),new,r.public,replacement.public,r.deployment,1,floor)
 
-    def oidc_fixture(self,entitlement=None):
-        r=self.r2_fixture()
+    def oidc_fixture(self,entitlement=None,authority=None,mutation_claim=None):
+        r=authority if authority is not None else self.r2_fixture()
         now=[1800000000]
         idp=TestIdP(r.local.parent,"key1")
         issuer="https://idp.example.invalid/realms/proof"
@@ -625,7 +626,7 @@ class Boundary(unittest.TestCase):
         principals={(issuer,"subject-alice"):"alice",(issuer,"subject-charlie"):"charlie",
                     (issuer,"subject-bob"):"bob"}
         tokens={a:secrets.token_hex(32) for a in ("alice","charlie","bob")}
-        gate=SessionGate(verifier,principals,tokens,r,Session,exchange=idp.exchange,entitlement=entitlement)
+        gate=SessionGate(verifier,principals,tokens,r,Session,exchange=idp.exchange,entitlement=entitlement,mutation_claim=mutation_claim)
         def claims(expected_nonce,**changes):
             value={"iss":issuer,"aud":"cephas-crm-proof","sub":"subject-alice",
                    "nonce":expected_nonce,"iat":now[0],"exp":now[0]+120,"auth_time":now[0],
@@ -867,6 +868,10 @@ class Boundary(unittest.TestCase):
         self.admin.query("TRUNCATE entproof.audit,entproof.contact,entproof.grant_state")
         epoch=self.actor_epoch()
         def claim(mode="initial"):
+            if mode=="import_revoked":
+                subprocess.run(["node",str(helper),"revoke",str(path),str(time.time_ns()//1000000)],
+                               check=True,capture_output=True,timeout=15)
+                return None
             result=subprocess.run(["node",str(ROOT.parent/"universal_licence"/"mutation_claim.mjs"),str(path),mode],
                                   capture_output=True,text=True,timeout=10)
             if result.returncode:
@@ -985,6 +990,99 @@ class Boundary(unittest.TestCase):
         s.query(f"SELECT entproof.create_contact('r1','c1','{epoch}')","42501")
         s.query("ROLLBACK")
         self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def integrated_fixture(self):
+        r=self.r2_fixture(IntegratedMutationAuthority)
+        epoch,claim=self.mutation_fixture()
+        _,now,idp,verifier,gate,claims=self.oidc_fixture(authority=r,mutation_claim=claim)
+        def login(subject="subject-alice",acr="urn:cephas:proof:mfa"):
+            browser=secrets.token_hex(32)
+            request=gate.begin_code(browser)
+            code=idp.authorize(request,claims(request["nonce"],sub=subject,acr=acr))
+            return gate.complete_code(request["state"],code,browser,verifier.issuer)
+        return r,epoch,claim,gate,login
+
+    def test_f04_integrated_authenticated_mutation_receipt_and_duplicate(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        session=login()
+        self.assertEqual(gate.create_contact(session,"A","1","r1","c1"),"applied")
+        head=r.guard()
+        self.assertEqual(head.audit_sequence,1)
+        self.assertEqual(r.witness.read()[0],2)
+        self.assertEqual(gate.create_contact(session,"A","1","r1","c1"),"duplicate")
+        self.assertEqual(r.guard(),head)
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r2","c2")
+
+    def test_f04_integrated_scope_mfa_membership_and_quarantine(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        for session,tenant in ((login("subject-bob"),"B"),
+                               (login(acr="urn:cephas:proof:password"),"A")):
+            with self.assertRaises(Denied):
+                gate.create_contact(session,tenant,"1","r1","c1")
+        session=login()
+        self.admin.query("UPDATE auth.membership SET active=false,revision=revision+1 WHERE principal='alice' AND tenant='A' AND bu='1'")
+        try:
+            with self.assertRaises(Denied):
+                gate.create_contact(session,"A","1","r1","c1")
+        finally:
+            self.admin.query("UPDATE auth.membership SET active=true,revision=revision+1 WHERE principal='alice' AND tenant='A' AND bu='1'")
+        r.quarantine()
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r1","c1")
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f04_integrated_imported_revocation_denies_existing_session(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        session=login()
+        claim("import_revoked")
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r1","c1")
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        self.assertEqual(r.guard().audit_sequence,0)
+
+    def test_f04_integrated_revocation_before_commit_rolls_back(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        calls=[]
+        def during(mode):
+            calls.append(mode)
+            if len(calls)==2:
+                claim("import_revoked")
+            return claim(mode)
+        gate._mutation_claim=during
+        with self.assertRaises(Denied):
+            gate.create_contact(login(),"A","1","r1","c1")
+        self.assertEqual(calls,["current","current"])
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        self.assertEqual(r.guard().audit_sequence,0)
+
+    def test_f03_integrated_audit_rollback_detected_by_retained_checkpoint(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        session=login()
+        gate.create_contact(session,"A","1","r1","c1")
+        self.admin.query("TRUNCATE entproof.audit,entproof.contact")
+        self.admin.query("UPDATE entproof.grant_state SET used=0")
+        with self.assertRaises(AuthorityDenied):
+            r.guard()
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r2","c2")
+        self.assertEqual(r.external().audit_sequence,1)
+
+    def test_f03_integrated_lost_anchor_commit_blocks_retry(self):
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        session=login()
+        original=r._append_receipt
+        def interrupted(*args):
+            raise RuntimeError("simulated anchor interruption")
+        r._append_receipt=interrupted
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r1","c1")
+        r._append_receipt=original
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+        self.assertEqual(r.external().audit_sequence,0)
+        with self.assertRaises(Denied):
+            gate.create_contact(session,"A","1","r1","c1")
 
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
@@ -1590,7 +1688,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 90:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 96:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):

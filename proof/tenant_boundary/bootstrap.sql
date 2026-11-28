@@ -196,6 +196,27 @@ GRANT USAGE ON SCHEMA crm TO proof_alice_a1,proof_charlie_a1,proof_bob_b1;
 GRANT SELECT ON crm.item,crm.note TO proof_alice_a1,proof_charlie_a1,proof_bob_b1;
 RESET ROLE;
 
+-- Mutation authorization locks live membership and epoch until commit.
+SET ROLE proof_auth_owner;
+CREATE FUNCTION auth.lock_mutation_scope(expected_epoch uuid)
+RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $body$
+BEGIN
+ IF NOT auth.allowed('A','1') THEN RETURN false; END IF;
+ PERFORM 1 FROM auth.actor_login a JOIN auth.membership m
+ ON a.principal=m.principal AND a.tenant=m.tenant AND a.bu=m.bu
+ WHERE a.login=session_user AND a.tenant='A' AND a.bu='1' AND m.active
+ FOR SHARE OF a,m;
+ IF NOT FOUND THEN RETURN false; END IF;
+ PERFORM 1 FROM auth.epoch WHERE singleton AND value=expected_epoch FOR SHARE;
+ IF NOT FOUND THEN RETURN false; END IF;
+ RETURN auth.allowed('A','1');
+END
+$body$;
+REVOKE ALL ON FUNCTION auth.lock_mutation_scope(uuid) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth.lock_mutation_scope(uuid) TO proof_data_owner;
+RESET ROLE;
+
 -- Disposable licensed contact mutation. Separate from the read-only proof.
 CREATE SCHEMA entproof AUTHORIZATION proof_data_owner;
 REVOKE ALL ON SCHEMA entproof FROM PUBLIC;
@@ -218,9 +239,10 @@ ALTER TABLE entproof.contact FORCE ROW LEVEL SECURITY;
 CREATE POLICY contact_scope ON entproof.contact TO proof_data_owner
  USING(auth.allowed(tenant,bu)) WITH CHECK(auth.allowed(tenant,bu));
 CREATE TABLE entproof.audit (
- request_id text PRIMARY KEY, actor name NOT NULL,
+ request_id text PRIMARY KEY, seq bigint NOT NULL UNIQUE CHECK(seq>0), actor name NOT NULL,
  tenant text NOT NULL, bu text NOT NULL, target text NOT NULL,
- licence_digest text NOT NULL, epoch uuid NOT NULL, recorded timestamptz NOT NULL,
+ licence_digest text NOT NULL, snapshot_digest text NOT NULL, cap bigint NOT NULL,
+ epoch uuid NOT NULL, recorded timestamptz NOT NULL,
  action text NOT NULL CHECK(action='create_contact'),
  FOREIGN KEY(tenant,bu,target) REFERENCES entproof.contact(tenant,bu,target),
  UNIQUE(tenant,bu,target)
@@ -241,7 +263,7 @@ BEGIN
  IF NOT FOUND OR NOT g.enabled OR g.epoch IS DISTINCT FROM expected_epoch
     OR clock_timestamp()>=g.expires
     OR clock_timestamp()>=transaction_timestamp()+interval '30 seconds'
-    OR NOT auth.allowed('A','1') THEN
+    OR NOT auth.lock_mutation_scope(expected_epoch) THEN
     RAISE EXCEPTION 'operation denied' USING ERRCODE='42501';
  END IF;
  SELECT * INTO previous FROM entproof.audit WHERE request_id=request_key;
@@ -254,8 +276,8 @@ BEGIN
  END IF;
  IF g.used>=g.cap THEN RAISE EXCEPTION 'operation denied' USING ERRCODE='42501'; END IF;
  INSERT INTO entproof.contact VALUES('A','1',target_key);
- INSERT INTO entproof.audit VALUES(request_key,session_user,'A','1',target_key,
-    g.licence_digest,g.epoch,clock_timestamp(),'create_contact');
+ INSERT INTO entproof.audit VALUES(request_key,g.used+1,session_user,'A','1',target_key,
+    g.licence_digest,g.snapshot_digest,g.cap,g.epoch,clock_timestamp(),'create_contact');
  UPDATE entproof.grant_state SET used=used+1 WHERE singleton;
  RETURN 'applied';
 END

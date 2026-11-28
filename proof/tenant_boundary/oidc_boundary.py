@@ -166,7 +166,7 @@ class OIDCVerifier:
 
 class SessionGate:
     """Trusted in-process session adapter with fixed principal/operation mapping."""
-    def __init__(self,verifier,principals,credentials,authority,factory,exchange=None,entitlement=None):
+    def __init__(self,verifier,principals,credentials,authority,factory,exchange=None,entitlement=None,mutation_claim=None):
         self._verifier=verifier
         self._principals=MappingProxyType(dict(principals))
         self._credentials=MappingProxyType(dict(credentials))
@@ -177,6 +177,7 @@ class SessionGate:
         self._sessions={}
         self._exchange=exchange
         self._entitlement=entitlement
+        self._mutation_claim=mutation_claim
         self._redirect='https://crm.example.invalid/oidc/callback'
         self._lock=threading.RLock()
 
@@ -284,5 +285,29 @@ class SessionGate:
                     self._entitlement.confirm(reservation,finished)
                 self._sessions[session]=(token,nonce,principal,deadline,finished)
                 return rows
+        except Exception:
+            raise Denied("identity denied") from None
+
+    def create_contact(self,session,tenant,bu,request,target):
+        try:
+            with self._lock:
+                now=self._verifier.now()
+                self._prune(now)
+                entry=self._sessions.get(session)
+                need(entry is not None and callable(self._mutation_claim))
+                token,nonce,principal,deadline,_=entry
+                actor=self._principals.get(principal)
+                need(actor in self._credentials)
+                def check():
+                    finished=self._verifier.now()
+                    actual,acr,_,_=self._verifier.verify(token,nonce)
+                    need(actual==principal and acr=="urn:cephas:proof:mfa")
+                    need(finished<deadline and finished<now+30)
+                check()
+                result=self._authority.fenced_mutation(actor,tenant,bu,request,target,
+                    self._factory,self._mutation_claim,check)
+                check()
+                self._sessions[session]=(token,nonce,principal,deadline,self._verifier.now())
+                return result
         except Exception:
             raise Denied("identity denied") from None
