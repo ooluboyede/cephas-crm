@@ -19,6 +19,7 @@ from oidc_fixture import TestIdP
 from licence_bridge import ReadEntitlement
 from independent_authority import R2Proof, AuthorityDenied
 from integrated_mutation import IntegratedMutationAuthority
+from integration_boundary import IntegrationBoundary, Identity, ReplayJournal, canonical, DOMAIN, approved_destination, ai_payload
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1084,6 +1085,138 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(Denied):
             gate.create_contact(session,"A","1","r1","c1")
 
+    def integration_fixture(self):
+        import hashlib
+        import hmac
+        r,epoch,claim,gate,login=self.integrated_fixture()
+        sessions={"alice":login(),"charlie":login("subject-charlie")}
+        ids={"hook1":Identity("webhook","alice","A","1",secrets.token_bytes(32)),
+             "worker1":Identity("worker","charlie","A","1",secrets.token_bytes(32))}
+        clock=[1800000000]
+        journal=ReplayJournal(r.local.parent/"integration.sqlite",r.deployment)
+        journal.initialize()
+        def build(j=journal):
+            return IntegrationBoundary(ids,r,gate,sessions.__getitem__,j,lambda:clock[0])
+        def message(kid="hook1",body=canonical({"target":"contact1"}),**changes):
+            i=ids[kid]
+            p={"version":1,"kind":i.kind,"kid":kid,"audience":"cephas-crm-"+i.kind,
+               "deployment":r.deployment,"epoch":epoch,"tenant":i.tenant,"bu":i.bu,
+               "actor":i.actor,"operation":"create_contact","nonce":secrets.token_hex(32),
+               "issued":clock[0],"expires":clock[0]+60,"body_sha256":hashlib.sha256(body).hexdigest()}
+            p.update(changes)
+            sig=hmac.new(i.key,DOMAIN+canonical(p),hashlib.sha256).hexdigest()
+            return canonical({"payload":p,"signature":sig}),body
+        return r,gate,sessions,clock,journal,build,message
+
+    def test_f06_api_idempotency_and_request_body_binding(self):
+        r,gate,sessions,clock,journal,build,message=self.integration_fixture()
+        api=build()
+        body=canonical({"target":"contact1"})
+        self.assertEqual(api.api_create(sessions["alice"],"A","1","api1",body),"applied")
+        self.assertEqual(api.api_create(sessions["alice"],"A","1","api1",body),"duplicate")
+        for raw in (canonical({"target":"other"}),b'{"target":"contact1","target":"other"}'):
+            with self.assertRaises(Denied):
+                api.api_create(sessions["alice"],"A","1","api1",raw)
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+
+    def test_f06_webhook_signature_body_scope_and_replay(self):
+        r,gate,sessions,clock,journal,build,message=self.integration_fixture()
+        boundary=build()
+        raw,body=message()
+        bad=json.loads(raw)
+        bad["signature"]="0"*64
+        for env,data in ((canonical(bad),body),(raw,canonical({"target":"foreign"})),message(tenant="B")):
+            with self.assertRaises(Denied):
+                boundary.dispatch("webhook",env,data)
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        self.assertEqual(boundary.dispatch("webhook",raw,body),"applied")
+        # Reconstruct journal/adapter without initialization.
+        restarted=build(ReplayJournal(journal.path,r.deployment))
+        with self.assertRaises(Denied):
+            restarted.dispatch("webhook",raw,body)
+        self.assertEqual(self.mutation_counts(),["1|1|1"])
+
+    def test_f06_worker_audience_and_live_actor_reauthorization(self):
+        r,gate,sessions,clock,journal,build,message=self.integration_fixture()
+        boundary=build()
+        raw,body=message("worker1")
+        with self.assertRaises(Denied):
+            boundary.dispatch("webhook",raw,body)
+        # A valid worker key cannot substitute a different signed actor/session.
+        wrong,data=message("worker1",actor="alice")
+        with self.assertRaises(Denied):
+            boundary.dispatch("worker",wrong,data)
+        original=sessions["charlie"]
+        sessions["charlie"]=sessions["alice"]
+        with self.assertRaises(Denied):
+            boundary.dispatch("worker",raw,body)
+        sessions["charlie"]=original
+        with self.assertRaises(Denied):
+            boundary.dispatch("worker",raw,body)
+        self.admin.query("UPDATE auth.membership SET active=false,revision=revision+1 WHERE principal='charlie' AND tenant='A' AND bu='1'")
+        try:
+            raw,body=message("worker1")
+            with self.assertRaises(Denied):
+                boundary.dispatch("worker",raw,body)
+        finally:
+            self.admin.query("UPDATE auth.membership SET active=true,revision=revision+1 WHERE principal='charlie' AND tenant='A' AND bu='1'")
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        self.assertEqual(boundary.dispatch("worker",*message("worker1")),"applied")
+
+    def test_f06_message_deadline_deployment_epoch_and_operation_denied(self):
+        r,gate,sessions,clock,journal,build,message=self.integration_fixture()
+        boundary=build()
+        for change in ({"expires":clock[0]},{"issued":clock[0]+1},
+                       {"expires":clock[0]+61},{"deployment":str(uuid.uuid4())},
+                       {"epoch":str(uuid.uuid4())},{"operation":"delete_contact"},
+                       {"audience":"cephas-crm-worker"}):
+            with self.assertRaises(Denied):
+                boundary.dispatch("webhook",*message(**change))
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+        r.quarantine()
+        with self.assertRaises(Denied):
+            boundary.dispatch("webhook",*message())
+
+    def test_f06_durable_nonce_contention_and_missing_journal(self):
+        r,gate,sessions,clock,journal,build,message=self.integration_fixture()
+        def consume():
+            try:
+                ReplayJournal(journal.path,r.deployment).consume("worker","worker1","a"*32,"b"*64)
+                return "accepted"
+            except Denied:
+                return "denied"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs=[pool.submit(consume) for _ in range(2)]
+            self.assertEqual(sorted(j.result(timeout=10) for j in jobs),["accepted","denied"])
+        journal.path.unlink()
+        with self.assertRaises(Denied):
+            build().dispatch("webhook",*message())
+        self.assertEqual(self.mutation_counts(),["0|0|0"])
+
+    def test_f06_egress_policy_rejects_private_mixed_and_unapproved_targets(self):
+        url="https://api.example.com/v1/messages"
+        public=["8.8.8.8"]
+        self.assertEqual(approved_destination(url,url,public,public,True),("8.8.8.8",))
+        for target,ips,allowed,enabled in (
+                (url,public,public,False),(url,["127.0.0.1"],["127.0.0.1"],True),
+                (url,["169.254.169.254"],["169.254.169.254"],True),
+                (url,["::ffff:8.8.8.8"],["::ffff:8.8.8.8"],True),
+                (url,["8.8.8.8","10.0.0.1"],["8.8.8.8","10.0.0.1"],True),
+                (url,["1.1.1.1"],public,True),(url+"/redirect",public,public,True),
+                ("https://user@api.example.com/v1/messages",public,public,True)):
+            with self.assertRaises(Denied):
+                approved_destination(target,url,ips,allowed,enabled)
+
+    def test_f06_ai_default_deny_and_no_record_or_tool_payload(self):
+        with self.assertRaises(Denied):
+            ai_payload({"record_count":1})
+        for metadata in ({"record_count":1,"record":"private"},
+                         {"record_count":1,"tool":"create_contact"},
+                         {"record_count":True}):
+            with self.assertRaises(Denied):
+                ai_payload(metadata,True)
+        self.assertEqual(ai_payload({"record_count":1},True),b'{"record_count":1}')
+
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1688,7 +1821,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 96:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 103:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):

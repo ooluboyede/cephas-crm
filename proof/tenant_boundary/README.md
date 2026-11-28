@@ -44,3 +44,5 @@ Gate 0.1.14.1 corrects two Run #29 test-harness failures and adds synthetic PKCE
 Gate 0.1.14.4 adds disposable atomic contact/quota/audit PostgreSQL proof with trusted synthetic issuer grant installation (90 PostgreSQL expected). See docs/security/GATE_0_1_14_4_ATOMIC_MUTATION_CERTIFICATION.md. Not a production mutation or certification.
 
 Gate 0.1.14.5 composes synthetic OIDC sessions, current signed grant verification, atomic contact mutation and independent receipt anchoring (96 PostgreSQL tests expected). See docs/security/GATE_0_1_14_5_INTEGRATED_MUTATION_ANCHOR.md. Separate commits, trusted test-only custody, no production certification.
+
+Gate 0.1.15 adds disposable API/webhook/worker dispatch, persistent replay journal and default-deny egress/AI policy tests (103 PostgreSQL expected). See docs/security/GATE_0_1_15_INTEGRATION_BOUNDARY.md. No HTTP transport, queue or provider enabled.

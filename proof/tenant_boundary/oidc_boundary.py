@@ -288,7 +288,8 @@ class SessionGate:
         except Exception:
             raise Denied("identity denied") from None
 
-    def create_contact(self,session,tenant,bu,request,target):
+    def create_contact(self,session,tenant,bu,request,target,*,expected_actor=None,
+                       expected_epoch=None,admission_deadline=None,admission_clock=None):
         try:
             with self._lock:
                 now=self._verifier.now()
@@ -297,15 +298,19 @@ class SessionGate:
                 need(entry is not None and callable(self._mutation_claim))
                 token,nonce,principal,deadline,_=entry
                 actor=self._principals.get(principal)
-                need(actor in self._credentials)
+                need(actor in self._credentials and (expected_actor is None or actor==expected_actor))
+                if expected_epoch is not None:
+                    need(self._authority.guard().epoch==expected_epoch)
                 def check():
                     finished=self._verifier.now()
                     actual,acr,_,_=self._verifier.verify(token,nonce)
                     need(actual==principal and acr=="urn:cephas:proof:mfa")
                     need(finished<deadline and finished<now+30)
+                    if admission_deadline is not None:
+                        need(callable(admission_clock) and admission_clock()<admission_deadline)
                 check()
                 result=self._authority.fenced_mutation(actor,tenant,bu,request,target,
-                    self._factory,self._mutation_claim,check)
+                    self._factory,self._mutation_claim,check,expected_epoch=expected_epoch)
                 check()
                 self._sessions[session]=(token,nonce,principal,deadline,self._verifier.now())
                 return result

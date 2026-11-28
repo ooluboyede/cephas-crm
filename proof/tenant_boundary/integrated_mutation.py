@@ -52,7 +52,7 @@ class IntegratedMutationAuthority(R2Proof):
         expected=f"{claim['licence']}|{claim['snapshot']}|{claim['cap']}|{claim['expiry']}|{epoch}|t"
         demand(self.primary.query("SELECT licence_digest,snapshot_digest,cap,round(extract(epoch FROM expires)*1000)::bigint,epoch,enabled FROM entproof.grant_state")==[expected])
 
-    def fenced_mutation(self,actor,tenant,bu,request,target,factory,claim,session_check):
+    def fenced_mutation(self,actor,tenant,bu,request,target,factory,claim,session_check,expected_epoch=None):
         # All service callbacks are injected by trusted SessionGate setup.
         identifier(request)
         identifier(target)
@@ -61,6 +61,7 @@ class IntegratedMutationAuthority(R2Proof):
         outcome=[]
         def apply(head):
             self._match(head)
+            demand(expected_epoch is None or head.epoch==expected_epoch)
             initial=claim("current")
             self._grant_matches(initial,head.epoch)
             s=factory(role)
