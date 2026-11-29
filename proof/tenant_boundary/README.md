@@ -48,3 +48,5 @@ Gate 0.1.14.5 composes synthetic OIDC sessions, current signed grant verificatio
 Gate 0.1.15 adds disposable API/webhook/worker dispatch, persistent replay journal and default-deny egress/AI policy tests (103 PostgreSQL expected). See docs/security/GATE_0_1_15_INTEGRATION_BOUNDARY.md. No HTTP transport, queue or provider enabled.
 
 Gate 0.1.15.1 adds explicit human action approval, scoped workload proof and durable one-attempt job state (110 PostgreSQL tests expected). See docs/security/GATE_0_1_15_1_WORKLOAD_APPROVAL_BOUNDARY.md. Network transport and AI retrieval remain disabled.
+
+Gate 0.1.15.2 adds synthetic permission-filtered AI count retrieval, current signed AI entitlement and controlled TLS socket-pair tests (116 PostgreSQL harness tests expected). See docs/security/GATE_0_1_15_2_AI_RETRIEVAL_TLS_RECOVERY.md. External communication stays disabled; integration journal recovery contract proposed only.

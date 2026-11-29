@@ -17,6 +17,7 @@ _ROLES = MappingProxyType({
 _OPERATIONS = MappingProxyType({
     "list_items":"SELECT value FROM crm.item ORDER BY id",
     "list_notes":"SELECT value FROM crm.note ORDER BY id",
+    "ai_context":"SELECT id::text FROM crm.item WHERE auth.ai_record_allowed(tenant,bu,id) ORDER BY id LIMIT 101",
 })
 
 

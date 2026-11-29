@@ -269,10 +269,12 @@ class SessionGate:
                 need(actual==principal)
                 actor=self._principals.get(principal)
                 need(actor in self._credentials)
-                need(operation in ("list_items","list_notes"))
+                need(operation in ("list_items","list_notes","ai_context"))
+                if operation=="ai_context":
+                    need(self._entitlement is not None)
                 # Synthetic privileged action uses configured exact ACR, not email or
                 # client claims of role/membership. Database checks live membership.
-                if operation=="list_notes":
+                if operation in ("list_notes","ai_context"):
                     need(acr=="urn:cephas:proof:mfa")
                 reservation=None
                 if self._entitlement is not None:
@@ -333,3 +335,10 @@ class SessionGate:
                 return actor
         except Exception:
             raise Denied("approval denied") from None
+
+    def ai_context(self,session,tenant,bu):
+        """Local synthetic metadata only, no model/provider invocation."""
+        rows=self.execute(session,tenant,bu,"ai_context")
+        need(len(rows)<=100 and all(re.fullmatch(r"[1-9][0-9]{0,9}",v) for v in rows))
+        need(len(set(rows))==len(rows))
+        return {"record_count":len(rows)}

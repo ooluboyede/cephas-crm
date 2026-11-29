@@ -16,7 +16,7 @@ try{
   const r=JSON.parse(bytes.toString('utf8'));
   need(Object.keys(r).sort().join(',')==='action,now,requestId,target');
   need(Number.isSafeInteger(r.now)&&r.now>=0);
-  need(['read_items','read_notes'].includes(r.action));
+  need(['read_items','read_notes','ai_context'].includes(r.action));
   const store=new EntitlementStore(join(dir,'state.sqlite'),config,()=>r.now);
   const status=store.execute(r.action,r.requestId,r.target);
   need(status==='applied'||status==='duplicate');

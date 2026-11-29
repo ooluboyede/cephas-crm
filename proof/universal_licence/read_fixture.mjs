@@ -12,17 +12,19 @@ if(mode==='revoke'){
   new EntitlementStore(path,{...c,keys:new Map(c.keys)},()=>now)
     .importSnapshot(readFileSync(join(dir,'revoked.json')));
 }else if(mode==='init'){
-  if(!['full','no_notes','no_api','zero','no_contact','zero_tx'].includes(profile))throw new Error('profile');
+  if(!['full','no_notes','no_api','zero','no_contact','zero_tx','ai'].includes(profile))throw new Error('profile');
   const pair=generateKeyPairSync('ed25519'), der=pair.publicKey.export({type:'spki',format:'der'});
   const keys=[['v1',{status:'active',material:der.toString('base64'),
     fingerprint:'sha256:'+createHash('sha256').update(der).digest('hex')}]];
   const binding={productCode:'CEPHAS_CRM',customerCode:'TEST-A',deploymentId:'TEST-D',environment:'staging',deploymentModel:'on_premises'};
   const modules=['contact_management','customer_service'],features=['api_access'];
+  if(profile==='ai')modules.push('ai_customer_intelligence');
+  const tier=profile==='ai'?'enterprise':'professional';
   const limits={users:1,transactions:1,apiCalls:2,sites:1,businessUnits:1};
-  const policy={tier:'professional',modules,features,maxLimits:limits,maxGraceDays:0,unlimitedQuotas:[],requireSnapshot:true};
+  const policy={tier,modules,features,maxLimits:limits,maxGraceDays:0,unlimitedQuotas:[],requireSnapshot:true};
   const signed=p=>Buffer.from(JSON.stringify({payload:p,signature:sign(null,Buffer.from(JSON.stringify(p)),pair.privateKey).toString('base64url'),algorithm:'Ed25519'}));
   const raw=signed({schemaVersion:'1.0',licenseId:'TEST-L',customer:{code:'TEST-A',name:'Test'},
-    product:{code:'CEPHAS_CRM',name:'CEPHAS CRM'},tier:{code:'professional',name:'Professional'},
+    product:{code:'CEPHAS_CRM',name:'CEPHAS CRM'},tier:{code:tier,name:profile==='ai'?'Enterprise':'Professional'},
     deployment:{id:'TEST-D',model:'on_premises',environment:'staging'},issuedAt:iso(now-1000),
     expiresAt:iso(now+120000),gracePeriodDays:0,
     limits:{...limits,apiCalls:profile==='zero'?0:2,transactions:profile==='zero_tx'?0:1},

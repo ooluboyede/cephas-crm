@@ -287,3 +287,25 @@ REVOKE ALL ON FUNCTION entproof.create_contact(text,text,uuid) FROM PUBLIC;
 GRANT USAGE ON SCHEMA entproof TO proof_alice_a1,proof_charlie_a1,proof_bob_b1;
 GRANT EXECUTE ON FUNCTION entproof.create_contact(text,text,uuid) TO proof_alice_a1,proof_charlie_a1;
 RESET ROLE;
+
+-- AI retrieval permission inventory, distinct from ordinary CRM read grants.
+SET ROLE proof_auth_owner;
+CREATE TABLE auth.ai_record_permission(
+ principal text NOT NULL, tenant text NOT NULL, bu text NOT NULL, item_id integer NOT NULL,
+ PRIMARY KEY(principal,tenant,bu,item_id),
+ FOREIGN KEY(principal,tenant,bu) REFERENCES auth.membership(principal,tenant,bu)
+);
+INSERT INTO auth.ai_record_permission VALUES('alice','A','1',1);
+CREATE FUNCTION auth.ai_record_allowed(t text,b text,i integer)
+RETURNS boolean LANGUAGE sql STABLE SECURITY DEFINER
+SET search_path=pg_catalog,pg_temp AS $body$
+ SELECT auth.allowed(t,b) AND EXISTS (
+   SELECT 1 FROM auth.actor_login a JOIN auth.ai_record_permission p
+     ON p.principal=a.principal AND p.tenant=a.tenant AND p.bu=a.bu
+   WHERE a.login=session_user AND a.tenant=t AND a.bu=b AND p.item_id=i
+ )
+$body$;
+REVOKE ALL ON auth.ai_record_permission FROM PUBLIC;
+REVOKE ALL ON FUNCTION auth.ai_record_allowed(text,text,integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION auth.ai_record_allowed(text,text,integer) TO proof_alice_a1,proof_charlie_a1,proof_bob_b1;
+RESET ROLE;

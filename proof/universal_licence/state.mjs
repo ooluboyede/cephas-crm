@@ -13,6 +13,7 @@ const OPERATIONS = Object.freeze({
   add_unit: ['module','account_management','businessUnits'],
   read_items: ['module','contact_management','apiCalls','api_access'],
   read_notes: ['module','customer_service','apiCalls','api_access'],
+  ai_context: ['module','ai_customer_intelligence','apiCalls','api_access'],
 });
 function demand(ok){if(!ok)throw new Invalid('offline entitlement denied');}
 function hash(s){return createHash('sha256').update(s).digest('hex');}

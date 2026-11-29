@@ -21,6 +21,7 @@ from independent_authority import R2Proof, AuthorityDenied
 from integrated_mutation import IntegratedMutationAuthority
 from integration_boundary import IntegrationBoundary, Identity, ReplayJournal, canonical, DOMAIN, approved_destination, ai_payload
 from job_delegation import DelegationBoundary, JobJournal, signed, WORKLOAD
+from protected_transport import connection_plan, tls_exchange, post_disabled
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1355,6 +1356,129 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(Denied):
             build().execute(envelope(job,digest))
 
+    def test_f06_ai_context_record_scope_and_signed_entitlement(self):
+        r,now,gate,login,revoke,path=self.licensed_fixture("ai")
+        self.assertEqual(gate.ai_context(login(),"A","1"),{"record_count":1})
+        # Charlie has ordinary same-scope read access but no AI record grant.
+        self.assertEqual(gate.ai_context(login("subject-charlie"),"A","1"),{"record_count":0})
+        with self.assertRaises(Denied):
+            gate.ai_context(login("subject-bob"),"B","1")
+        with self.assertRaises(Denied):
+            gate.ai_context(login(),"A","1")  # shared API quota exhausted
+        r,now,gate,login,revoke,path=self.licensed_fixture("full")
+        with self.assertRaises(Denied):
+            gate.ai_context(login(),"A","1")  # no AI module
+
+    def test_f06_ai_context_live_acl_and_licence_revocation(self):
+        r,now,gate,login,revoke,path=self.licensed_fixture("ai")
+        self.admin.query("DELETE FROM auth.ai_record_permission WHERE principal='alice' AND tenant='A' AND bu='1' AND item_id=1")
+        try:
+            self.assertEqual(gate.ai_context(login(),"A","1"),{"record_count":0})
+        finally:
+            self.admin.query("INSERT INTO auth.ai_record_permission VALUES('alice','A','1',1)")
+        revoke()
+        with self.assertRaises(Denied):
+            gate.ai_context(login(),"A","1")
+        ordinary=self.open("proof_alice_a1")
+        ordinary.query("INSERT INTO auth.ai_record_permission VALUES('alice','A','1',2)","42501")
+
+    def test_f06_ai_context_never_uses_unlicensed_regression_path(self):
+        r,now,idp,verifier,gate,claims=self.oidc_fixture()
+        state,nonce=gate.begin()
+        session=gate.complete(state,idp.token(claims(nonce)))
+        with self.assertRaises(Denied):
+            gate.ai_context(session,"A","1")
+        with self.assertRaises(Denied):
+            post_disabled("https://api.example.com",b"{}")
+
+    def transport_fixture(self):
+        import ssl
+        directory=tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path=Path(directory.name)
+        cert=path/"cert.pem"
+        key=path/"key.pem"
+        subprocess.run(["openssl","req","-x509","-newkey","rsa:2048","-nodes",
+                        "-keyout",str(key),"-out",str(cert),"-days","1",
+                        "-subj","/CN=api.example.com","-addext","subjectAltName=DNS:api.example.com"],
+                       check=True,capture_output=True,timeout=15)
+        server=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.load_cert_chain(cert,key)
+        client=ssl.create_default_context(cafile=str(cert))
+        client.minimum_version=ssl.TLSVersion.TLSv1_2
+        return server,client
+
+    def local_tls(self,server,client,response,host="api.example.com"):
+        import socket
+        a,b=socket.socketpair()
+        def serve():
+            try:
+                b.settimeout(3)
+                with server.wrap_socket(b,server_side=True) as tls:
+                    raw=b""
+                    while b"\r\n\r\n" not in raw and len(raw)<4096:
+                        chunk=tls.recv(1024)
+                        if not chunk:
+                            return b""
+                        raw+=chunk
+                    head,body=raw.split(b"\r\n\r\n",1)
+                    while len(body)<2:
+                        chunk=tls.recv(1024)
+                        if not chunk:
+                            return b""
+                        body+=chunk
+                    tls.sendall(response)
+                    return head+b"\r\n\r\n"+body
+            except OSError:
+                return b""
+            finally:
+                b.close()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job=pool.submit(serve)
+            try:
+                result=tls_exchange(a,host,"/v1/messages",b"{}",client)
+            finally:
+                a.close()
+                request=job.result(timeout=10)
+        return result,request
+
+    def test_f06_tls_real_handshake_and_hostname_trust(self):
+        import ssl
+        server,client=self.transport_fixture()
+        response=b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
+        result,request=self.local_tls(server,client,response)
+        self.assertEqual(result,b"{}")
+        self.assertIn(b"Host: api.example.com\r\n",request)
+        self.assertTrue(request.endswith(b"\r\n\r\n{}"))
+        with self.assertRaises(Denied):
+            self.local_tls(server,client,response,host="other.example.com")
+        untrusted=ssl.create_default_context()
+        untrusted.minimum_version=ssl.TLSVersion.TLSv1_2
+        with self.assertRaises(Denied):
+            self.local_tls(server,untrusted,response)
+
+    def test_f06_tls_rejects_redirects_and_ambiguous_or_oversized_responses(self):
+        server,client=self.transport_fixture()
+        for response in (
+            b"HTTP/1.1 302 Found\r\nLocation: https://other.example.com/\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}"):
+            with self.assertRaises(Denied):
+                self.local_tls(server,client,response)
+
+    def test_f06_numeric_connection_plan_denies_rebinding_candidates(self):
+        import socket
+        url="https://api.example.com/v1/messages"
+        plan=connection_plan(url,url,["8.8.8.8"],["8.8.8.8"],True)
+        self.assertEqual(plan,("api.example.com","/v1/messages",socket.AF_INET,("8.8.8.8",443)))
+        for candidates in (["8.8.8.8","127.0.0.1"],["1.1.1.1"],["::ffff:8.8.8.8"]):
+            with self.assertRaises(Denied):
+                connection_plan(url,url,candidates,["8.8.8.8"],True)
+        with self.assertRaises(Denied):
+            connection_plan(url,url,["8.8.8.8"],["8.8.8.8"])
+
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1959,7 +2083,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 110:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 116:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):

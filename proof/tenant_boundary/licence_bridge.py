@@ -8,7 +8,7 @@ from pathlib import Path
 from broker import Denied
 
 _SCRIPT=Path(__file__).resolve().parent.parent/"universal_licence"/"read_bridge.mjs"
-_ACTIONS={"list_items":"read_items","list_notes":"read_notes"}
+_ACTIONS={"list_items":"read_items","list_notes":"read_notes","ai_context":"ai_context"}
 
 
 class ReadEntitlement:
