@@ -1,0 +1,84 @@
+{
+  "services": {
+    "primary": {
+      "image": "postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
+      "pull_policy": "never",
+      "network_mode": "none",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "environment": {
+        "POSTGRES_PASSWORD_FILE": "/run/secrets/primary_password",
+        "POSTGRES_INITDB_ARGS": "--auth-host=scram-sha-256"
+      },
+      "secrets": [
+        "primary_password"
+      ],
+      "volumes": [
+        "primary_data:/var/lib/postgresql"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres"
+        ],
+        "interval": "1s",
+        "timeout": "3s",
+        "retries": 30
+      },
+      "stop_grace_period": "10s"
+    },
+    "authority": {
+      "image": "postgres@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328",
+      "pull_policy": "never",
+      "network_mode": "none",
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "environment": {
+        "POSTGRES_PASSWORD_FILE": "/run/secrets/authority_password",
+        "POSTGRES_INITDB_ARGS": "--auth-host=scram-sha-256"
+      },
+      "secrets": [
+        "authority_password"
+      ],
+      "volumes": [
+        "authority_data:/var/lib/postgresql"
+      ],
+      "healthcheck": {
+        "test": [
+          "CMD",
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres"
+        ],
+        "interval": "1s",
+        "timeout": "3s",
+        "retries": 30
+      },
+      "stop_grace_period": "10s"
+    }
+  },
+  "volumes": {
+    "primary_data": {},
+    "authority_data": {}
+  },
+  "secrets": {
+    "primary_password": {
+      "file": "./primary.password"
+    },
+    "authority_password": {
+      "file": "./authority.password"
+    }
+  }
+}

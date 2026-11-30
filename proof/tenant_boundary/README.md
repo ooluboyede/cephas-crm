@@ -54,3 +54,5 @@ Gate 0.1.15.2 adds synthetic permission-filtered AI count retrieval, current sig
 Gate 0.1.16 corrects the AI permission restore inventory and adds an encrypted authenticated disposable recovery bundle drill (120 PostgreSQL harness tests expected). See docs/security/GATE_0_1_16_COORDINATED_RECOVERY_PROOF.md. Not a full deployment or production RPO/RTO claim.
 
 Gate 0.1.16.1 adds a signed quiescent cutover manifest retained outside the restored set and read-only restored entitlement runtime inspection (125 PostgreSQL harness tests expected). See docs/security/GATE_0_1_16_1_SIGNED_CUTOVER_CHECKPOINT.md. No full production recovery claim.
+
+Gate 0.1.16.2 adds a two-database isolated Compose qualification and separately wrapped synthetic backup recovery keys (129 PostgreSQL harness tests expected). See docs/security/GATE_0_1_16_2_DEPLOYMENT_KEY_CUSTODY.md. No full CRM deployment or independent custodian claim.

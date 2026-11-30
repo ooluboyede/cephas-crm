@@ -24,6 +24,8 @@ from job_delegation import DelegationBoundary, JobJournal, signed, WORKLOAD
 from protected_transport import connection_plan, tls_exchange, post_disabled
 from recovery_bundle import seal, open_bundle, COMPONENTS
 from cutover_checkpoint import CutoverAuthority
+from deployment_probe import ComposeProbe
+from backup_key_custody import wrap_pair, recover_pair
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1703,6 +1705,76 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(AuthorityDenied):
             r.activate(meta["epoch"])
 
+    def test_f07_compose_isolated_database_and_dependency_readiness(self):
+        probe=ComposeProbe()
+        self.addCleanup(probe.close)
+        probe.start()
+        self.assertNotEqual(probe.inspect("primary"),probe.inspect("authority"))
+        self.assertTrue(probe.ready())
+        probe.query("primary","CREATE TABLE public.proof_marker(value text)")
+        probe.query("primary","INSERT INTO public.proof_marker VALUES('primary_only')")
+        self.assertEqual(probe.query("authority","SELECT to_regclass('public.proof_marker') IS NULL"),"t")
+        probe.compose("stop","authority")
+        self.assertFalse(probe.ready())
+        self.assertEqual(probe.query("primary","SELECT value FROM public.proof_marker"),"primary_only")
+        probe.compose("up","-d","--wait","--wait-timeout","60",timeout=90)
+        self.assertTrue(probe.ready())
+        self.assertEqual(probe.query("primary","SELECT value FROM public.proof_marker"),"primary_only")
+
+    def custody_fixture(self):
+        import hashlib
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture()
+        path=r.local.parent
+        pairs=[]
+        for purpose in ("encryption","authentication"):
+            directory=path/purpose
+            directory.mkdir(mode=0o700)
+            private=directory/"private.pem"
+            public=directory/"public.pem"
+            subprocess.run(["openssl","genpkey","-algorithm","RSA","-pkeyopt","rsa_keygen_bits:3072",
+                            "-out",str(private)],check=True,capture_output=True,timeout=20)
+            private.chmod(0o600)
+            subprocess.run(["openssl","pkey","-in",str(private),"-pubout","-out",str(public)],
+                           check=True,capture_output=True,timeout=10)
+            pairs.append((private,public))
+        context={"deployment":meta["deployment"],"epoch":meta["epoch"],
+                 "bundle_digest":hashlib.sha256(bundle).hexdigest()}
+        wrapped=wrap_pair(enc,mac,pairs[0][1],pairs[1][1],context)
+        r.authority.query("CREATE TABLE anchor.key_capsule(singleton boolean PRIMARY KEY CHECK(singleton),digest text NOT NULL)")
+        r.authority.query(f"INSERT INTO anchor.key_capsule VALUES(true,'{hashlib.sha256(wrapped).hexdigest()}')")
+        expected=r.authority.query("SELECT digest FROM anchor.key_capsule WHERE singleton")[0]
+        return r,meta,components,bundle,context,wrapped,expected,pairs
+
+    def test_f07_backup_key_recovery_with_two_distinct_custodians(self):
+        r,meta,components,bundle,context,wrapped,expected,pairs=self.custody_fixture()
+        enc,mac=recover_pair(wrapped,expected,context,pairs[0][0],pairs[1][0])
+        self.assertEqual(open_bundle(bundle,context["bundle_digest"],meta,enc,mac),components)
+        self.assertEqual(r.external().phase,"quarantine")
+
+    def test_f07_key_recovery_missing_swapped_or_foreign_custodian_denied(self):
+        r,meta,components,bundle,context,wrapped,expected,pairs=self.custody_fixture()
+        for a,b in ((pairs[1][0],pairs[0][0]),(pairs[0][0],pairs[0][0]),
+                    (pairs[0][0],pairs[1][0].parent/"missing.pem")):
+            with self.assertRaises(Denied):
+                recover_pair(wrapped,expected,context,a,b)
+        self.assertEqual(r.external().phase,"quarantine")
+
+    def test_f07_key_recovery_rejects_capsule_tamper_and_wrong_backup(self):
+        import hashlib
+        r,meta,components,bundle,context,wrapped,expected,pairs=self.custody_fixture()
+        obj=json.loads(wrapped)
+        obj["encryption"]["capsule"]=obj["authentication"]["capsule"]
+        modified=canonical(obj)
+        with self.assertRaises(Denied):
+            recover_pair(modified,expected,context,pairs[0][0],pairs[1][0])
+        # Even a substituted retained digest cannot make an OAEP capsule for
+        # the wrong custodian/purpose decrypt correctly.
+        with self.assertRaises(Denied):
+            recover_pair(modified,hashlib.sha256(modified).hexdigest(),context,pairs[0][0],pairs[1][0])
+        foreign={**context,"bundle_digest":"0"*64}
+        with self.assertRaises(Denied):
+            recover_pair(wrapped,expected,foreign,pairs[0][0],pairs[1][0])
+
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -2308,7 +2380,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 125:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 129:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):
