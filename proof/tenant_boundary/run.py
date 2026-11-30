@@ -22,6 +22,7 @@ from integrated_mutation import IntegratedMutationAuthority
 from integration_boundary import IntegrationBoundary, Identity, ReplayJournal, canonical, DOMAIN, approved_destination, ai_payload
 from job_delegation import DelegationBoundary, JobJournal, signed, WORKLOAD
 from protected_transport import connection_plan, tls_exchange, post_disabled
+from recovery_bundle import seal, open_bundle, COMPONENTS
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1479,6 +1480,129 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(Denied):
             connection_plan(url,url,["8.8.8.8"],["8.8.8.8"])
 
+    def dr_fixture(self):
+        import hashlib
+        r=self.r2_fixture()
+        # Isolated logical recovery set with real journals and a real signed
+        # synthetic licence state. No production identity tokens or keys.
+        path=r.local.parent
+        jobs=JobJournal(path/"dr-jobs.sqlite",r.deployment)
+        jobs.initialize()
+        replay=ReplayJournal(path/"dr-replay.sqlite",r.deployment)
+        replay.initialize()
+        replay.consume("webhook","hook1","a"*32,"b"*64)
+        jobs.put("c"*64,b"synthetic-approval",b"{}",1800000000)
+        jobs.transition("c"*64,"pending","cancelled",1800000000)
+        jobs.put("d"*64,b"synthetic-approval",b"{}",1800000000)
+        jobs.claim("d"*64,b"synthetic-approval",b"{}",1800000000)
+        lic=path/"dr-licence"
+        lic.mkdir()
+        subprocess.run(["node",str(ROOT.parent/"universal_licence"/"read_fixture.mjs"),
+                        "init",str(lic),"1800000000000","full"],check=True,capture_output=True,timeout=15)
+        r.mutate("event1")
+        epoch=r.quarantine()
+        r.reconcile_epoch()
+        head=r.external()
+        self.assertEqual(head.phase,"quarantine")
+        self.assertEqual(head.epoch,epoch)
+        revision,digest=r.witness.read()
+        metadata={"deployment":r.deployment,"epoch":epoch,"receipt_revision":revision,
+                  "receipt_digest":digest,"audit_sequence":head.audit_sequence,"audit_digest":head.digest}
+        dump=subprocess.run(["docker","exec","-e","PGPASSWORD="+PASSWORDS["postgres"],NAME,
+            "pg_dump","-h","127.0.0.1","-U","postgres","-d","postgres","--data-only",
+            "--table=r2.epoch","--table=r2.effect","--table=r2.outbox","--format=custom"],
+            check=True,capture_output=True).stdout
+        files={"recovery.sqlite":r.local,"jobs.sqlite":jobs.path,"replay.sqlite":replay.path,
+               "licence-state.sqlite":lic/"state.sqlite","licence-config.json":lic/"config.json",
+               "licence.json":lic/"licence.json","snapshot.json":lic/"snapshot.json"}
+        components={"database.dump":dump,**{k:v.read_bytes() for k,v in files.items()}}
+        encryption,authentication=secrets.token_bytes(32),secrets.token_bytes(32)
+        bundle=seal(components,metadata,encryption,authentication)
+        # Separate authority cluster retains exact expected bundle digest.
+        # Admin-only disposable setup, NOT an independently administered vault.
+        r.authority.query("CREATE TABLE anchor.backup_checkpoint(singleton boolean PRIMARY KEY CHECK(singleton),digest text NOT NULL)")
+        r.authority.query(f"INSERT INTO anchor.backup_checkpoint VALUES(true,'{hashlib.sha256(bundle).hexdigest()}')")
+        def verify(raw=bundle,meta=metadata,enc=encryption,mac=authentication):
+            current=r.external()
+            rev,dig=r.witness.read()
+            self.assertEqual(current.phase,"quarantine")
+            self.assertEqual((current.epoch,current.audit_sequence,current.digest,rev,dig),
+                             (meta["epoch"],meta["audit_sequence"],meta["audit_digest"],
+                              meta["receipt_revision"],meta["receipt_digest"]))
+            expected=r.authority.query("SELECT digest FROM anchor.backup_checkpoint WHERE singleton")
+            self.assertEqual(len(expected),1)
+            return open_bundle(raw,expected[0],meta,enc,mac)
+        return r,jobs,replay,metadata,files,components,bundle,verify,encryption,authentication
+
+    def test_f07_encrypted_recovery_bundle_and_coordinated_restore(self):
+        started=time.monotonic()
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture()
+        restored=verify()
+        self.assertEqual(restored,components)
+        # Deliberate loss in the disposable primary cluster and local journals.
+        self.admin.query("TRUNCATE r2.effect,r2.outbox,r2.epoch")
+        for path in files.values():
+            path.unlink()
+        self.assertEqual(r.external().phase,"quarantine")
+        with self.assertRaises(AuthorityDenied):
+            r.guard()
+        subprocess.run(["docker","exec","-i","-e","PGPASSWORD="+PASSWORDS["postgres"],NAME,
+            "pg_restore","-h","127.0.0.1","-U","postgres","-d","postgres",
+            "--data-only","--single-transaction","--exit-on-error"],input=restored["database.dump"],
+            check=True,capture_output=True)
+        for key,path in files.items():
+            path.write_bytes(restored[key])
+        # Only explicit verified recovery may activate the authority again.
+        r.reconcile_epoch()
+        with self.assertRaises(AuthorityDenied):
+            r.guard()
+        self.assertEqual(r.local_head(),(meta["audit_sequence"],meta["audit_digest"]))
+        with self.assertRaises(Denied):
+            replay.consume("webhook","hook1","a"*32,"b"*64)
+        for job in ("c"*64,"d"*64):
+            with self.assertRaises(Denied):
+                jobs.pending(job,1800000000)
+        self.assertEqual(read_state(r.local),RecoveryState(2,meta["epoch"]))
+        r.activate(meta["epoch"])
+        self.assertEqual(r.guard().audit_sequence,1)
+        print(f"DR disposable capture/restore/reconcile elapsed_seconds={time.monotonic()-started:.3f}",flush=True)
+
+    def test_f07_bundle_rejects_tamper_wrong_key_and_incomplete_inventory(self):
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture()
+        altered=bytearray(bundle)
+        altered[len(altered)//2]^=1
+        for raw in (bytes(altered),bundle[:-1]):
+            with self.assertRaises(Denied):
+                verify(raw)
+        with self.assertRaises(Denied):
+            verify(enc=secrets.token_bytes(32))
+        with self.assertRaises(Denied):
+            verify(mac=secrets.token_bytes(32))
+        for missing in COMPONENTS:
+            with self.assertRaises(Denied):
+                seal({k:v for k,v in components.items() if k!=missing},meta,enc,mac)
+
+    def test_f07_old_bundle_denied_against_separately_retained_checkpoint(self):
+        import hashlib
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture()
+        replacement=seal(components,meta,enc,mac)
+        self.assertNotEqual(bundle,replacement)
+        # Retained digest is updated explicitly by trusted authority operator.
+        r.authority.query(f"UPDATE anchor.backup_checkpoint SET digest='{hashlib.sha256(replacement).hexdigest()}'")
+        with self.assertRaises(Denied):
+            verify(bundle)
+        self.assertEqual(verify(replacement),components)
+        self.assertEqual(r.external().phase,"quarantine")
+
+    def test_f07_bundle_requires_exact_scope_and_current_receipt(self):
+        import hashlib
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture()
+        expected=hashlib.sha256(bundle).hexdigest()
+        for changes in ({"deployment":str(uuid.uuid4())},{"epoch":str(uuid.uuid4())},
+                        {"receipt_revision":meta["receipt_revision"]+1},{"audit_digest":"f"*64}):
+            with self.assertRaises(Denied):
+                open_bundle(bundle,expected,{**meta,**changes},enc,mac)
+
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -1650,7 +1774,7 @@ class Boundary(unittest.TestCase):
             ["docker", "exec", "-e", "PGPASSWORD="+PASSWORDS["postgres"], NAME,
              "pg_dump", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres",
              "--data-only", "--table=auth.epoch", "--table=auth.binding",
-             "--table=auth.membership", "--format=custom"],
+             "--table=auth.membership", "--table=auth.ai_record_permission", "--format=custom"],
             check=True, capture_output=True).stdout
         self.admin.query("UPDATE auth.membership SET active=false,revision=revision+1 WHERE principal='alice' AND tenant='A' AND bu='1'")
         self.admin.query("UPDATE auth.epoch SET value=gen_random_uuid()")
@@ -1658,13 +1782,14 @@ class Boundary(unittest.TestCase):
         broker, tokens = self.broker()
         self.assertNotEqual(old_epoch, expected_epoch)
         try:
-            self.admin.query("TRUNCATE auth.binding,auth.membership,auth.epoch")
+            self.admin.query("TRUNCATE auth.binding,auth.ai_record_permission,auth.membership,auth.epoch")
             subprocess.run(
                 ["docker", "exec", "-i", "-e", "PGPASSWORD="+PASSWORDS["postgres"], NAME,
                  "pg_restore", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres",
-                 "--data-only", "--exit-on-error"], input=dump, check=True,
+                 "--data-only", "--single-transaction", "--exit-on-error"], input=dump, check=True,
                 stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             self.assertEqual(self.admin.query("SELECT value FROM auth.epoch"), [old_epoch])
+            self.assertEqual(self.admin.query("SELECT principal,tenant,bu,item_id FROM auth.ai_record_permission ORDER BY principal,tenant,bu,item_id"),["alice|A|1|1"])
             self.assertEqual(self.admin.query(
                 "SELECT active FROM auth.membership WHERE principal='alice' AND tenant='A' AND bu='1'"), ["t"])
             with self.assertRaisesRegex(Denied, "^denied$"):
@@ -2083,7 +2208,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 116:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 120:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):
