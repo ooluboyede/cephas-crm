@@ -23,6 +23,7 @@ from integration_boundary import IntegrationBoundary, Identity, ReplayJournal, c
 from job_delegation import DelegationBoundary, JobJournal, signed, WORKLOAD
 from protected_transport import connection_plan, tls_exchange, post_disabled
 from recovery_bundle import seal, open_bundle, COMPONENTS
+from cutover_checkpoint import CutoverAuthority
 from recovery_state import RecoveryState, initialize, advance, read_state
 
 ROOT = Path(__file__).resolve().parent
@@ -1480,9 +1481,9 @@ class Boundary(unittest.TestCase):
         with self.assertRaises(Denied):
             connection_plan(url,url,["8.8.8.8"],["8.8.8.8"])
 
-    def dr_fixture(self):
+    def dr_fixture(self,authority_class=R2Proof,seed_usage=False):
         import hashlib
-        r=self.r2_fixture()
+        r=self.r2_fixture(authority_class)
         # Isolated logical recovery set with real journals and a real signed
         # synthetic licence state. No production identity tokens or keys.
         path=r.local.parent
@@ -1499,6 +1500,8 @@ class Boundary(unittest.TestCase):
         lic.mkdir()
         subprocess.run(["node",str(ROOT.parent/"universal_licence"/"read_fixture.mjs"),
                         "init",str(lic),"1800000000000","full"],check=True,capture_output=True,timeout=15)
+        if seed_usage:
+            ReadEntitlement(lic).reserve("alice","A","1","list_items",1800000000)
         r.mutate("event1")
         epoch=r.quarantine()
         r.reconcile_epoch()
@@ -1602,6 +1605,103 @@ class Boundary(unittest.TestCase):
                         {"receipt_revision":meta["receipt_revision"]+1},{"audit_digest":"f"*64}):
             with self.assertRaises(Denied):
                 open_bundle(bundle,expected,{**meta,**changes},enc,mac)
+
+    def cutover_fixture(self):
+        r,jobs,replay,meta,files,components,bundle,verify,enc,mac=self.dr_fixture(
+            CutoverAuthority,seed_usage=True)
+        now=[1800000000000]
+        r.configure(files,lambda:now[0])
+        r.retain_cutover()
+        return r,jobs,replay,meta,files,components,bundle,verify,now
+
+    def test_f07_signed_cutover_restores_licence_usage_and_journals(self):
+        r,jobs,replay,meta,files,components,bundle,verify,now=self.cutover_fixture()
+        restored=verify()
+        self.admin.query("TRUNCATE r2.effect,r2.outbox,r2.epoch")
+        for path in files.values():
+            path.unlink()
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        subprocess.run(["docker","exec","-i","-e","PGPASSWORD="+PASSWORDS["postgres"],NAME,
+            "pg_restore","-h","127.0.0.1","-U","postgres","-d","postgres",
+            "--data-only","--single-transaction","--exit-on-error"],input=restored["database.dump"],
+            check=True,capture_output=True)
+        for key,path in files.items():
+            path.write_bytes(restored[key])
+        r.reconcile_epoch()
+        self.assertEqual(r._runtime()["usage"]["apiCalls"],1)
+        r.activate(meta["epoch"])
+        self.assertEqual(r.guard().audit_sequence,1)
+        bridge=ReadEntitlement(files["licence-state.sqlite"].parent)
+        bridge.reserve("alice","A","1","list_items",1800000000)
+        with self.assertRaises(Denied):
+            bridge.reserve("alice","A","1","list_items",1800000000)
+        with self.assertRaises(Denied):
+            replay.consume("webhook","hook1","a"*32,"b"*64)
+
+    def test_f07_cutover_partial_restore_and_job_replay_rollback_denied(self):
+        r,jobs,replay,meta,files,components,bundle,verify,now=self.cutover_fixture()
+        for name,sql in (("jobs.sqlite","UPDATE jobs SET state='pending'"),
+                         ("replay.sqlite","DELETE FROM replay"),
+                         ("licence-state.sqlite","DELETE FROM effects")):
+            with sqlite3.connect(files[name]) as db:
+                db.execute(sql)
+            with self.assertRaises(AuthorityDenied):
+                r.activate(meta["epoch"])
+            self.assertEqual(r.external().phase,"quarantine")
+            files[name].write_bytes(components[name])
+        files["licence-config.json"].unlink()
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        files["licence-config.json"].write_bytes(components["licence-config.json"])
+        r.activate(meta["epoch"])
+        self.assertEqual(r.guard().audit_sequence,1)
+
+    def test_f07_cutover_manifest_missing_or_tampered_denied(self):
+        r,jobs,replay,meta,files,components,bundle,verify,now=self.cutover_fixture()
+        original=r.cutover_floor.read_bytes()
+        r.cutover_floor.unlink()
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        r.cutover_floor.write_bytes(original)
+        row=r.authority.query("SELECT signature FROM anchor.cutover_manifest")[0]
+        r.authority.query("UPDATE anchor.cutover_manifest SET signature=repeat('0',128)")
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        r.authority.query(f"UPDATE anchor.cutover_manifest SET signature='{row}'")
+        r.activate(meta["epoch"])
+        self.assertEqual(r.guard().audit_sequence,1)
+
+    def test_f07_cutover_expired_licence_or_clock_rollback_denied(self):
+        r,jobs,replay,meta,files,components,bundle,verify,now=self.cutover_fixture()
+        now[0]-=1
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        now[0]=1800000120001
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
+        self.assertEqual(r.external().phase,"quarantine")
+
+    def test_f07_cutover_interrupted_activation_commit_blocks_restart(self):
+        r,jobs,replay,meta,files,components,bundle,verify,now=self.cutover_fixture()
+        original=r.authority
+        class Interrupted:
+            def query(self,sql):
+                if sql=="COMMIT":
+                    original.query("ROLLBACK")
+                    raise RuntimeError("simulated activation commit loss")
+                return original.query(sql)
+        r.authority=Interrupted()
+        try:
+            with self.assertRaises(AuthorityDenied):
+                r.activate(meta["epoch"])
+        finally:
+            r.authority=original
+        self.assertEqual(r.witness.read()[0],meta["receipt_revision"]+1)
+        with self.assertRaises(AuthorityDenied):
+            r.guard()
+        with self.assertRaises(AuthorityDenied):
+            r.activate(meta["epoch"])
 
     def recovery_fixture(self):
         directory = tempfile.TemporaryDirectory()
@@ -2208,7 +2308,7 @@ def main():
         print("Server:", with_version.stdout.strip(), "merge SHA:", os.environ.get("GITHUB_SHA", "local"),
               "PR head:", os.environ.get("PROOF_PR_HEAD", "local"), flush=True)
         result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(Boundary))
-        if not result.wasSuccessful() or result.skipped or result.testsRun != 120:
+        if not result.wasSuccessful() or result.skipped or result.testsRun != 125:
             raise SystemExit(1)
     finally:
         for container in (NAME, AUTHORITY_NAME):

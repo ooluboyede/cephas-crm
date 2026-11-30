@@ -119,6 +119,31 @@ export class EntitlementStore {
       return 'renewed';
     });
   }
+  inspectRecovery(){
+    // Read-only, quiescent disposable cutover check. Never consumes quota,
+    // advances time, repairs state, or substitutes for normal authorization.
+    let db;
+    try{
+      demand(lstatSync(this.#path).isFile());
+      db=new DatabaseSync(this.#path,{readOnly:true});
+      db.exec('PRAGMA query_only=ON; BEGIN;');
+      demand(db.prepare('PRAGMA integrity_check').get().integrity_check==='ok');
+      const {row,prior,raw}=this.#load(db),c=this.#context(row.observed);
+      const licence=licenceFor(this.#config,Buffer.from(row.licence),c,raw,prior);
+      demand(licence.licenseId===row.licence_id&&licence.issuedAt===row.issued&&licence.expiresAt===row.expiry);
+      const effects=db.prepare('SELECT request_id,action,target,quota FROM effects ORDER BY request_id LIMIT 4097').all();
+      demand(effects.length<=4096);
+      const usage={users:0,transactions:0,apiCalls:0,sites:0,businessUnits:0};
+      for(const e of effects){
+        identifier(e.request_id);identifier(e.target);
+        demand(Object.hasOwn(OPERATIONS,e.action)&&OPERATIONS[e.action][2]===e.quota);
+        usage[e.quota]++;
+      }
+      for(const q of Object.keys(usage))demand(licence.limits[q]===null||usage[q]<=licence.limits[q]);
+      return {licenceDigest:row.licence_digest,snapshotDigest:row.snapshot_digest,usage};
+    }catch{throw new Invalid('recovery entitlement denied');}
+    finally{if(db)db.close();}
+  }
   execute(action,requestId,target){
     const result=transaction(this.#path,db=>{
       const {row,prior,raw}=this.#load(db),c=this.#context(row.observed);

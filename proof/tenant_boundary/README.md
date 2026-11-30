@@ -52,3 +52,5 @@ Gate 0.1.15.1 adds explicit human action approval, scoped workload proof and dur
 Gate 0.1.15.2 adds synthetic permission-filtered AI count retrieval, current signed AI entitlement and controlled TLS socket-pair tests (116 PostgreSQL harness tests expected). See docs/security/GATE_0_1_15_2_AI_RETRIEVAL_TLS_RECOVERY.md. External communication stays disabled; integration journal recovery contract proposed only.
 
 Gate 0.1.16 corrects the AI permission restore inventory and adds an encrypted authenticated disposable recovery bundle drill (120 PostgreSQL harness tests expected). See docs/security/GATE_0_1_16_COORDINATED_RECOVERY_PROOF.md. Not a full deployment or production RPO/RTO claim.
+
+Gate 0.1.16.1 adds a signed quiescent cutover manifest retained outside the restored set and read-only restored entitlement runtime inspection (125 PostgreSQL harness tests expected). See docs/security/GATE_0_1_16_1_SIGNED_CUTOVER_CHECKPOINT.md. No full production recovery claim.
